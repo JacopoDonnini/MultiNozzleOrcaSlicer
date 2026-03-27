@@ -21,3 +21,52 @@ The history favors concise, sentence-style subject lines with optional issue ref
 
 ## Security & Configuration Tips
 Follow `SECURITY.md` for vulnerability reporting. Keep API tokens and printer credentials out of tracked configs; use `sandboxes/` for experimental settings. When touching third-party code in `deps_src/`, record the upstream commit or release in your PR description and run the relevant platform build script to confirm integration.
+
+# Feature-Specific Agent Instructions: Multi-Nozzle Research
+
+## Context
+This repository is being explored for a new feature:
+support different nozzle sizes within the same print, such as:
+- smaller nozzle for outer perimeters
+- larger nozzle for infill
+
+## Primary rule
+Do not implement blindly. Analysis must come before code changes.
+
+## Required first phase
+Before editing code, produce a deep architecture and feasibility analysis covering:
+- config/profile handling
+- nozzle diameter handling
+- extrusion width/spacing/flow logic
+- perimeter and infill generation
+- extruder/tool abstractions
+- tool/nozzle change logic
+- G-code emission
+- any H2C- or nozzle-change-related code paths
+
+## Mandatory deliverable
+Maintain `docs/multi_nozzle_research.md` as the authoritative working document for:
+- findings
+- code references
+- strategy comparison
+- risks
+- final recommendation
+
+## Hard rules
+- Do not assume variable line width is the same as variable nozzle diameter.
+- Do not start from GUI changes.
+- Every important claim must cite concrete files/classes/functions.
+- Compare multiple implementation strategies before recommending one.
+- Prefer minimal, reversible, maintainable changes.
+
+## Required report sections
+1. Executive summary
+2. Architecture map
+3. Nozzle-size semantics
+4. Role-based path generation analysis
+5. Multi-tool / tool-change analysis
+6. Candidate strategies
+7. Recommendation
+8. Implementation plan
+9. Testing plan
+10. Open questions and risks
