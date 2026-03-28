@@ -288,12 +288,46 @@ This milestone is deliberately limited to validation and feature gating. The goa
 - the new `detect_overhangs_for_lift` nozzle choice is intentionally conservative: it prefers avoiding under-detection of overhangs in mixed-wall-nozzle cases
 - the `PrintObject` overload of `generate_first_layer_tool_order` still follows its existing width-key semantics and does not broaden into a larger first-layer flow refactor
 
-## Follow-Up Sites For The Next Milestone
+## Implementation Update: Milestone 3
 
-These remain intentionally deferred after Milestone 2:
+### Files changed
+
+- `src/libslic3r/PerimeterGenerator.cpp`
+- `docs/multi_nozzle_research.md`
+
+### Exact code site changed
 
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::split_top_surfaces`
-  - currently mixes wall-nozzle assumptions into infill-adjacent geometry
+
+### Rationale
+
+This milestone remains intentionally narrow. `split_top_surfaces` already had the information needed for the approved v1 wall-plus-sparse-infill path: it had both `wall_filament` and `sparse_infill_filament`, plus `print_config.nozzle_diameter`. The unsafe part was not the whole function, but the final `fill_clip` width calculation, which derived sparse infill width from the wall tool's nozzle.
+
+`sparse_infill_filament` is not guaranteed to be strictly positive at this call site. The option is defined with default `1` in `src/libslic3r/PrintConfig.cpp`, but region normalization in `src/libslic3r/PrintObject.cpp::region_config_from_model_volume` only clamps out-of-range extruders and does not rewrite `0`. That matches the existing defensive behavior in `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`, which lets `get_at()` fall back to the first nozzle entry when the role extruder id is `0`, and the helper added in `src/libslic3r/GCode/ToolOrdering.cpp` in Milestone 2.
+
+### What changed in `split_top_surfaces`
+
+- kept perimeter and bridge-side calculations bound to the existing wall/perimeter flows
+- renamed the wall nozzle lookup to make that role explicit in the bridge margin path
+- changed the final sparse-infill-adjacent `fill_clip` calculation to read `nozzle_diameter` from `sparse_infill_filament` instead of `wall_filament`
+- added a narrow defensive fallback so `sparse_infill_filament <= 0` resolves to the first nozzle entry, matching the existing role-flow and first-layer-ordering defensive pattern
+- kept the existing width-resolution behavior by still using `sparse_infill_line_width` first and only falling back to `Flow::auto_extrusion_width(frInfill, nozzle_diameter)` when needed
+
+### What was fixed
+
+- `split_top_surfaces` no longer blindly uses the wall tool's nozzle when computing the sparse-infill width that contracts `fill_clip`
+- the `fill_clip` used later for `top_infill_exp` is now aligned with the sparse infill tool in mixed-nozzle wall-plus-sparse-infill prints
+
+### Remaining risks or assumptions
+
+- the bridge-margin path inside `split_top_surfaces` still uses the wall nozzle, which is consistent with the current perimeter/bridge-side logic and was left untouched for this milestone
+- `split_top_surfaces` still does not have a dedicated sparse-infill `Flow` object; this milestone only fixes the nozzle source for the sparse-infill width lookup already present in the function
+- solid and top solid infill still share neighboring boundary logic in broader `PerimeterGenerator` paths and remain deferred
+
+## Follow-Up Sites For The Next Milestone
+
+These remain intentionally deferred after Milestone 3:
+
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::generate_lower_polygons_series`

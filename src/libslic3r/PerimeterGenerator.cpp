@@ -598,7 +598,7 @@ void PerimeterGenerator::split_top_surfaces(const ExPolygons &orig_polygons, ExP
     // get the real top surface
     ExPolygons grown_lower_slices;
     ExPolygons bridge_checker;
-    auto nozzle_diameter = this->print_config->nozzle_diameter.get_at(this->config->wall_filament - 1);
+    const auto wall_nozzle_diameter = this->print_config->nozzle_diameter.get_at(this->config->wall_filament - 1);
     // Check whether surface be bridge or not
     if (this->lower_slices != NULL) {
         // BBS: get the Polygons below the polygon this layer
@@ -607,7 +607,7 @@ void PerimeterGenerator::split_top_surfaces(const ExPolygons &orig_polygons, ExP
         double bridge_offset = std::max(double(ext_perimeter_spacing), (double(perimeter_width)));
         // SoftFever: improve bridging
         const float bridge_margin =
-            std::min(float(scale_(BRIDGE_INFILL_MARGIN)), float(scale_(nozzle_diameter * BRIDGE_INFILL_MARGIN / 0.4)));
+            std::min(float(scale_(BRIDGE_INFILL_MARGIN)), float(scale_(wall_nozzle_diameter * BRIDGE_INFILL_MARGIN / 0.4)));
         bridge_checker = offset_ex(diff_ex(orig_polygons, lower_polygons_series_clipped, ApplySafetyOffset::Yes),
                                    1.5 * bridge_offset + bridge_margin + perimeter_spacing / 2.);
     }
@@ -626,9 +626,15 @@ void PerimeterGenerator::split_top_surfaces(const ExPolygons &orig_polygons, ExP
     top_polygons = diff_ex(fill_clip, inner_polygons, ApplySafetyOffset::Yes);
     // increase by half peri the inner space to fill the frontier between last and stored.
     top_fills = union_ex(top_fills, top_polygons);
-    //set the clip to the external wall but go back inside by infill_extrusion_width/2 to be sure the extrusion won't go outside even with a 100% overlap.
-    double infill_spacing_unscaled = this->config->sparse_infill_line_width.get_abs_value(nozzle_diameter);
-    if (infill_spacing_unscaled == 0) infill_spacing_unscaled = Flow::auto_extrusion_width(frInfill, nozzle_diameter);
+    // Set the clip to the external wall but go back inside by the sparse infill width / 2 to
+    // keep top-infill clipping aligned with the actual infill tool in mixed-nozzle prints.
+    // Match the existing role-flow fallback for legacy / default extruder id 0 by
+    // using the first nozzle entry when sparse_infill_filament is not explicitly set.
+    const auto sparse_infill_nozzle_diameter =
+        this->print_config->nozzle_diameter.get_at((this->config->sparse_infill_filament > 0) ? this->config->sparse_infill_filament - 1 : 0);
+    double infill_spacing_unscaled = this->config->sparse_infill_line_width.get_abs_value(sparse_infill_nozzle_diameter);
+    if (infill_spacing_unscaled == 0)
+        infill_spacing_unscaled = Flow::auto_extrusion_width(frInfill, sparse_infill_nozzle_diameter);
     fill_clip = offset_ex(orig_polygons, double(ext_perimeter_spacing / 2.) - scale_(infill_spacing_unscaled / 2.));
     // ExPolygons oldLast = last;
 
