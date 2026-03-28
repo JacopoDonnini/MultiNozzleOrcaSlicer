@@ -324,15 +324,66 @@ This milestone remains intentionally narrow. `split_top_surfaces` already had th
 - `split_top_surfaces` still does not have a dedicated sparse-infill `Flow` object; this milestone only fixes the nozzle source for the sparse-infill width lookup already present in the function
 - solid and top solid infill still share neighboring boundary logic in broader `PerimeterGenerator` paths and remain deferred
 
+## Implementation Update: Milestone 4
+
+### Files changed
+
+- `src/libslic3r/Slicing.cpp`
+- `docs/multi_nozzle_research.md`
+
+### Exact code site inspected
+
+- `src/libslic3r/Slicing.cpp::SlicingParameters::create_from_config`
+- `src/libslic3r/Slicing.cpp::min_layer_height_from_nozzle`
+- `src/libslic3r/Slicing.cpp::max_layer_height_from_nozzle`
+- `src/libslic3r/PrintObject.cpp::PrintObject::object_extruders`
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::collect_object_printing_extruders`
+
+### Was the bug confirmed?
+
+Yes. The indexing bug in the `object_extruders` path is real.
+
+### Evidence and rationale
+
+- `src/libslic3r/PrintObject.cpp::PrintObject::object_extruders` explicitly documents and returns 0-based extruder indices
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::collect_object_printing_extruders` also pushes `extruder_id - 1`, confirming the same 0-based representation
+- `src/libslic3r/Slicing.hpp` documents `Slicing::min_layer_height_from_nozzle` and `Slicing::max_layer_height_from_nozzle` as taking 1-based nozzle indices
+- the local `PrintConfig` helpers in `src/libslic3r/Slicing.cpp` use `idx_nozzle - 1` when indexing `min_layer_height`, `max_layer_height`, and `nozzle_diameter`
+- before this fix, `SlicingParameters::create_from_config` passed each 0-based `object_extruders` entry directly into those 1-based helpers
+
+That meant:
+
+- extruder index `0` mapped to helper input `0`, which falls back to the first nozzle entry
+- extruder index `1` also mapped to the first nozzle entry because the helper subtracts `1`
+- more generally, every non-zero object extruder was shifted down by one nozzle slot in the layer-height limit path
+
+### What changed
+
+- `src/libslic3r/Slicing.cpp::SlicingParameters::create_from_config` now adds `1` when passing `object_extruders` entries into `min_layer_height_from_nozzle` and `max_layer_height_from_nozzle`
+- added a short code comment documenting the representation mismatch:
+  - `object_extruders` is 0-based
+  - the helpers are 1-based
+  - helper input `0` is reserved for the existing first-nozzle fallback
+
+### Why this fix is correct
+
+- it changes only the confirmed bad caller
+- it keeps the existing support-filament paths unchanged, because those are already 1-based and were correct
+- it keeps the existing `object_extruders.empty()` fallback unchanged
+- it preserves the established helper semantics instead of refactoring unrelated slicing code
+
+### Remaining risks or assumptions
+
+- this milestone resolves the confirmed off-by-one in `SlicingParameters::create_from_config`
+- the dynamic `Slicing::min_layer_height_from_nozzle` and `Slicing::max_layer_height_from_nozzle` APIs remain 1-based by contract and were not changed
+
 ## Follow-Up Sites For The Next Milestone
 
-These remain intentionally deferred after Milestone 3:
+These remain intentionally deferred after Milestone 4:
 
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::generate_lower_polygons_series`
-- `src/libslic3r/Slicing.cpp`
-  - confirm and, if needed, fix object-extruder indexing in layer-height helpers
 - `src/libslic3r/Support/TreeSupport.cpp::TreeSupport::detect_overhangs`
 - `src/libslic3r/Support/TreeSupport.cpp::TreeSupport::draw_circles`
 
