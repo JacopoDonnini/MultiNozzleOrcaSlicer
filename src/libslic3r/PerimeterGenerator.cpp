@@ -654,6 +654,21 @@ void PerimeterGenerator::split_top_surfaces(const ExPolygons &orig_polygons, ExP
     //}
 }
 
+static coord_t sparse_infill_spacing_for_internal_surfaces(const PrintRegionConfig &region_config,
+                                                           const PrintObjectConfig &object_config,
+                                                           const PrintConfig &print_config)
+{
+    ConfigOptionFloatOrPercent config_width = region_config.sparse_infill_line_width;
+    if (config_width.value == 0)
+        config_width = object_config.line_width;
+
+    // Match the existing role-based fallback for legacy / default extruder id 0 by
+    // using the first nozzle entry when sparse_infill_filament is not explicitly set.
+    const auto sparse_infill_nozzle_diameter =
+        float(print_config.nozzle_diameter.get_at((region_config.sparse_infill_filament > 0) ? region_config.sparse_infill_filament - 1 : 0));
+    return Flow::new_from_config_width(frInfill, config_width, sparse_infill_nozzle_diameter, float(object_config.layer_height.value)).scaled_spacing();
+}
+
 // Port "extra perimeters on overhangs" from PrusaSlicer. Original author: PavelMikus pavel.mikus.mail@seznam.cz
 // Based on: https://github.com/prusa3d/PrusaSlicer/blob/c05542590d7c2d73eb69bbf7a82a482a075815c1/src/libslic3r/PerimeterGenerator.cpp#L667-L1071
 // find out if paths touch - at least one point of one path is within limit distance of second path
@@ -1143,8 +1158,9 @@ void PerimeterGenerator::process_classic()
     // overhang perimeters
     m_mm3_per_mm_overhang      		= this->overhang_flow.mm3_per_mm();
 
-    // solid infill
-    coord_t solid_infill_spacing    = this->solid_infill_flow.scaled_spacing();
+    // stInternal regions are later emitted as sparse infill, so derive their boundary
+    // spacing from the sparse-infill role instead of the solid-infill role.
+    const coord_t sparse_infill_spacing = sparse_infill_spacing_for_internal_surfaces(*this->config, *this->object_config, *this->print_config);
 
     // prepare grown lower layer slices for overhang detection
     if (this->lower_slices != nullptr && this->config->detect_overhang_wall) {
@@ -1621,10 +1637,10 @@ void PerimeterGenerator::process_classic()
         coord_t top_infill_peri_overlap = 0;
         if (inset > 0) {
             if(this->layer_id == 0 || this->upper_slices == nullptr){
-                infill_peri_overlap = coord_t(scale_(this->config->top_bottom_infill_wall_overlap.get_abs_value(unscale<double>(inset + solid_infill_spacing / 2))));
+                infill_peri_overlap = coord_t(scale_(this->config->top_bottom_infill_wall_overlap.get_abs_value(unscale<double>(inset + sparse_infill_spacing / 2))));
             }else{
-                infill_peri_overlap = coord_t(scale_(this->config->infill_wall_overlap.get_abs_value(unscale<double>(inset + solid_infill_spacing / 2))));
-                top_infill_peri_overlap = coord_t(scale_(this->config->top_bottom_infill_wall_overlap.get_abs_value(unscale<double>(inset + solid_infill_spacing / 2))));
+                infill_peri_overlap = coord_t(scale_(this->config->infill_wall_overlap.get_abs_value(unscale<double>(inset + sparse_infill_spacing / 2))));
+                top_infill_peri_overlap = coord_t(scale_(this->config->top_bottom_infill_wall_overlap.get_abs_value(unscale<double>(inset + sparse_infill_spacing / 2))));
             }
             inset -= infill_peri_overlap;
         }
@@ -1634,7 +1650,7 @@ void PerimeterGenerator::process_classic()
             ex.simplify_p(m_scaled_resolution, &pp);
         ExPolygons not_filled_exp = union_ex(pp);
         // collapse too narrow infill areas
-        coord_t min_perimeter_infill_spacing = coord_t(solid_infill_spacing * (1. - INSET_OVERLAP_TOLERANCE));
+        coord_t min_perimeter_infill_spacing = coord_t(sparse_infill_spacing * (1. - INSET_OVERLAP_TOLERANCE));
 
         ExPolygons infill_exp = offset2_ex(
             not_filled_exp,
@@ -2093,8 +2109,9 @@ void PerimeterGenerator::process_arachne()
     // overhang perimeters
     m_mm3_per_mm_overhang = this->overhang_flow.mm3_per_mm();
 
-    // solid infill
-    coord_t solid_infill_spacing = this->solid_infill_flow.scaled_spacing();
+    // stInternal regions are later emitted as sparse infill, so derive their boundary
+    // spacing from the sparse-infill role instead of the solid-infill role.
+    const coord_t sparse_infill_spacing = sparse_infill_spacing_for_internal_surfaces(*this->config, *this->object_config, *this->print_config);
 
     // prepare grown lower layer slices for overhang detection
     if (this->lower_slices != nullptr && this->config->detect_overhang_wall) {
@@ -2496,7 +2513,7 @@ void PerimeterGenerator::process_arachne()
             ex.simplify_p(m_scaled_resolution, &pp);
         ExPolygons not_filled_exp = union_ex(pp);
         // collapse too narrow infill areas
-        const auto    min_perimeter_infill_spacing = coord_t(solid_infill_spacing * (1. - INSET_OVERLAP_TOLERANCE));
+        const auto    min_perimeter_infill_spacing = coord_t(sparse_infill_spacing * (1. - INSET_OVERLAP_TOLERANCE));
 
         ExPolygons infill_exp = offset2_ex(
             not_filled_exp,

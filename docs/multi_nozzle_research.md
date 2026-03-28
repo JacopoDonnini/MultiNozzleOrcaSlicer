@@ -377,13 +377,201 @@ That meant:
 - this milestone resolves the confirmed off-by-one in `SlicingParameters::create_from_config`
 - the dynamic `Slicing::min_layer_height_from_nozzle` and `Slicing::max_layer_height_from_nozzle` APIs remain 1-based by contract and were not changed
 
-## Follow-Up Sites For The Next Milestone
+## Checkpoint Update: Deferred `PerimeterGenerator` Sites
 
-These remain intentionally deferred after Milestone 4:
+### Scope of this checkpoint
+
+This checkpoint is analysis only. No code was changed. The goal was to decide whether the remaining deferred `PerimeterGenerator` sites are actually required for the approved narrow v1 contract:
+
+- real multi-tool printing
+- walls on one tool/nozzle
+- sparse infill on another tool/nozzle
+- backend-only hardening
+
+### Exact code sites inspected
 
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::generate_lower_polygons_series`
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::make_perimeters`
+- `src/libslic3r/Fill/Fill.cpp::group_fills`
+- `src/libslic3r/PerimeterGenerator.hpp::PerimeterGenerator`
+
+### Classification summary
+
+| Function | Unsafe assumption found? | Affected role/path | Practical impact on narrow v1 wall + sparse infill path | Classification |
+|---|---|---|---|---|
+| `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic` | Yes | `stInternal` fill-surface boundary generation still uses `solid_infill_flow.scaled_spacing()` | Yes | Required next for v1 correctness |
+| `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne` | Yes | `stInternal` fill-surface boundary generation still uses `solid_infill_flow.scaled_spacing()` | Yes | Required next for v1 correctness |
+| `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::generate_lower_polygons_series` | Not for the narrow v1 contract | wall overhang detection and perimeter support sampling | No direct sparse-infill impact under the current v1 scope | Deferred future hardening |
+
+### `process_classic`
+
+Evidence:
+
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::make_perimeters` sets `g.solid_infill_flow = this->flow(frSolidInfill)`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic` reads `solid_infill_spacing` from that `solid_infill_flow`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic` appends the resulting region to `fill_surfaces` as `stInternal`
+- `src/libslic3r/Fill/Fill.cpp::group_fills` later maps `stInternal` to `frInfill`, `layerm.region().extruder(frInfill)`, and sparse-infill flow/spacing
+
+What the code is doing:
+
+- `process_classic` computes `solid_infill_spacing` from `this->solid_infill_flow.scaled_spacing()`
+- it then uses that spacing in the generic internal-fill boundary logic:
+  - `infill_peri_overlap` and `top_infill_peri_overlap`
+  - `min_perimeter_infill_spacing`
+  - `infill_exp`
+  - `polyWithoutOverlap`
+- those polygons are appended as `stInternal`, not `stInternalSolid`
+
+Why this is unsafe:
+
+- `stInternal` is the normal sparse-infill surface type
+- the geometry is therefore being shaped with the solid-infill tool/nozzle, then later printed with the sparse-infill tool/nozzle
+
+Concrete failure if left unchanged:
+
+- if the sparse infill nozzle is larger than the solid-infill nozzle, narrow internal regions may survive collapse tests even though the sparse infill tool cannot fit them cleanly
+- if the sparse infill nozzle is smaller than the solid-infill nozzle, valid sparse infill regions may be trimmed too aggressively or overlap margins may be oversized
+- in both cases, the perimeter-to-sparse-infill boundary is wrong for mixed-nozzle-by-role
+
+Conclusion:
+
+`process_classic` is required next if the narrow v1 contract is meant to be correct on the classic wall generator path.
+
+### `process_arachne`
+
+Evidence:
+
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::make_perimeters` also provides `solid_infill_flow` to the Arachne path
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne` reads `solid_infill_spacing`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne` appends the resulting internal region as `stInternal`
+- `src/libslic3r/Fill/Fill.cpp::group_fills` later prints `stInternal` with sparse-infill role/tool/spacing
+
+What the code is doing:
+
+- `process_arachne` computes `solid_infill_spacing` from `this->solid_infill_flow.scaled_spacing()`
+- it uses that value in the generic internal-fill geometry:
+  - `min_perimeter_infill_spacing`
+  - `infill_exp`
+  - `polyWithoutOverlap`
+- the produced surfaces are appended as `stInternal`
+
+Why this is unsafe:
+
+- the same role mismatch exists here as in `process_classic`: sparse-infill surfaces are being sized with solid-infill spacing
+- unlike `split_top_surfaces`, this is not just a top-surface edge case; it affects the main Arachne internal-fill boundary path
+
+Concrete failure if left unchanged:
+
+- sparse infill generated from `stInternal` can be over-trimmed or under-collapsed relative to the actual sparse infill nozzle
+- this would show up as incorrect wall-to-infill clearance or survivability of thin sparse regions on Arachne-generated prints
+
+Conclusion:
+
+`process_arachne` is required next if the narrow v1 contract is meant to hold when Arachne is enabled.
+
+### `generate_lower_polygons_series`
+
+Evidence:
+
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::generate_lower_polygons_series` reads `nozzle_diameter` from `config->wall_filament`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic` uses its output to populate:
+  - `m_lower_polygons_series`
+  - `m_external_lower_polygons_series`
+  - `m_smaller_external_lower_polygons_series`
+- `src/libslic3r/PerimeterGenerator.cpp::traverse_loops` consumes those series only for perimeter overhang detection and `erOverhangPerimeter` splitting
+
+What the code is doing:
+
+- it builds a small series of lower-layer offsets from the current perimeter width and the wall nozzle diameter
+- those sampled polygons are used only to decide how perimeter paths are split into supported and overhang segments
+
+Why this is not currently required for narrow v1:
+
+- under the approved v1 contract, all walls still come from `wall_filament`
+- this function does not shape sparse-infill regions or `stInternal` boundaries
+- its wall-nozzle assumption only becomes problematic if wall roles themselves are split across different nozzles or if perimeter-only overhang heuristics are expanded later
+
+Concrete failure if left unchanged:
+
+- no direct sparse-infill geometry error is proven for the approved wall-plus-sparse-infill v1 scope
+- any remaining issue here is limited to wall overhang sampling, not the sparse infill execution path
+
+Conclusion:
+
+`generate_lower_polygons_series` should stay deferred for now.
+
+### Recommended next backend milestone
+
+The single best next backend milestone is one narrow `PerimeterGenerator` infill-boundary pass covering both:
+
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
+
+Target only the geometry that is later appended as `stInternal`, and make that path use sparse-infill spacing instead of solid-infill spacing. Do not widen into overhang-wall sampling, wipe tower, tree support, or broader perimeter refactors in the same milestone.
+
+## Implementation Update: Milestone 5
+
+### Files changed
+
+- `src/libslic3r/PerimeterGenerator.cpp`
+- `docs/multi_nozzle_research.md`
+
+### Exact code sites changed
+
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
+- local helper added in `src/libslic3r/PerimeterGenerator.cpp` for sparse-infill spacing used only by `stInternal` boundary geometry
+
+### Rationale
+
+The previous checkpoint confirmed that both perimeter generators were still shaping geometry later appended as `stInternal` with `solid_infill_flow.scaled_spacing()`. That was a confirmed role mismatch because `src/libslic3r/Fill/Fill.cpp::group_fills` later maps `stInternal` to sparse infill role/tool/flow.
+
+### What changed
+
+- added a small local helper that reconstructs sparse infill spacing from the existing role data already available in `PerimeterGenerator`:
+  - `sparse_infill_filament`
+  - `sparse_infill_line_width`
+  - object `line_width` fallback
+  - object nominal `layer_height`
+  - `print_config.nozzle_diameter`
+- the helper uses the same defensive fallback pattern already established elsewhere in this work:
+  - if `sparse_infill_filament <= 0`, use the first nozzle entry
+- `process_classic` now uses sparse infill spacing only in the boundary math that later becomes `stInternal`
+- `process_arachne` now uses sparse infill spacing only in the boundary math that later becomes `stInternal`
+
+### What was fixed
+
+- `stInternal` boundary geometry in `process_classic` no longer uses solid-infill spacing for:
+  - perimeter overlap sizing
+  - minimum surviving internal-fill width
+  - the resulting `stInternal` fill region
+- `stInternal` boundary geometry in `process_arachne` no longer uses solid-infill spacing for:
+  - minimum surviving internal-fill width
+  - the resulting `stInternal` fill region
+
+### Why this fix is correct for v1
+
+- it changes only geometry later appended as `stInternal`
+- it does not alter:
+  - gap fill flow selection
+  - solid infill or top solid infill behavior
+  - wall overhang sampling
+  - wipe tower or tree support behavior
+- it aligns `PerimeterGenerator` boundary shaping with the sparse infill role/tool that is already used downstream when `stInternal` surfaces are emitted
+
+### Remaining risks or assumptions
+
+- `generate_lower_polygons_series` still uses wall nozzle diameter and remains intentionally deferred because no direct sparse-infill correctness issue is proven there for the current v1 scope
+- broader solid/top-solid boundary logic remains outside this milestone
+
+## Follow-Up Sites For The Next Milestone
+
+These remain intentionally deferred after Milestone 5:
+
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::generate_lower_polygons_series`
+  - deferred future hardening; no direct sparse-infill correctness issue is proven for the current v1 scope
 - `src/libslic3r/Support/TreeSupport.cpp::TreeSupport::detect_overhangs`
 - `src/libslic3r/Support/TreeSupport.cpp::TreeSupport::draw_circles`
 
