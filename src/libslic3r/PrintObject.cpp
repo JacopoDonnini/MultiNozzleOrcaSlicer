@@ -720,10 +720,23 @@ void PrintObject::clear_overhangs_for_lift()
 
 static const float g_min_overhang_percent_for_lift = 0.3f;
 
+static double detect_overhangs_for_lift_wall_nozzle_diameter(const PrintObject &object)
+{
+    // detect_overhangs_for_lift operates on the whole object shape, so use the
+    // largest wall nozzle used by the object as a conservative mixed-nozzle fallback.
+    double nozzle_diameter = object.print()->config().nozzle_diameter.get_at(0);
+    for (const PrintRegion &region : object.all_regions()) {
+        const int wall_filament = region.config().wall_filament.value;
+        if (wall_filament > 0)
+            nozzle_diameter = std::max(nozzle_diameter, double(object.print()->config().nozzle_diameter.get_at(wall_filament - 1)));
+    }
+    return nozzle_diameter;
+}
+
 void PrintObject::detect_overhangs_for_lift()
 {
     if (this->set_started(posDetectOverhangsForLift)) {
-        const double nozzle_diameter = m_print->config().nozzle_diameter.get_at(0);
+        const double nozzle_diameter = detect_overhangs_for_lift_wall_nozzle_diameter(*this);
         const coordf_t line_width = this->config().get_abs_value("line_width", nozzle_diameter);
 
         const float min_overlap = line_width * g_min_overhang_percent_for_lift;

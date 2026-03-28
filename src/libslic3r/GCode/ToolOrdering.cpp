@@ -499,6 +499,23 @@ static void apply_first_layer_order(const DynamicPrintConfig* config, std::vecto
     }
 }
 
+static double wall_nozzle_diameter(const PrintConfig &print_config, int wall_filament)
+{
+    return print_config.nozzle_diameter.get_at((wall_filament > 0) ? wall_filament - 1 : 0);
+}
+
+static coordf_t first_layer_wall_width(const Print &print, const LayerRegion &layerm)
+{
+    return print.config().get_abs_value("initial_layer_line_width",
+        wall_nozzle_diameter(print.config(), layerm.region().config().wall_filament.value));
+}
+
+static coordf_t first_layer_wall_width(const PrintObject &object, const LayerRegion &layerm)
+{
+    return object.config().get_abs_value("line_width",
+        wall_nozzle_diameter(object.print()->config(), layerm.region().config().wall_filament.value));
+}
+
 // BBS
 std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Print& print)
 {
@@ -510,8 +527,9 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
         const Layer* target_layer = nullptr;
         for(auto layer : object->layers()){
             for(auto layerm : layer->regions()){
+                const coordf_t initial_layer_line_width = first_layer_wall_width(print, *layerm);
                 for(auto& expoly : layerm->raw_slices){
-                    if (!offset_ex(expoly, -0.2 * scale_(print.config().initial_layer_line_width)).empty()) {
+                    if (!offset_ex(expoly, -0.2 * scale_(initial_layer_line_width)).empty()) {
                         target_layer = layer;
                         break;
                     }
@@ -528,11 +546,9 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
 
         for (auto layerm : target_layer->regions()) {
             int extruder_id = layerm->region().config().option("wall_filament")->getInt();
+            const coordf_t initial_layer_line_width = first_layer_wall_width(print, *layerm);
 
             for (auto expoly : layerm->raw_slices) {
-                const double nozzle_diameter = print.config().nozzle_diameter.get_at(0);
-                const coordf_t initial_layer_line_width = print.config().get_abs_value("initial_layer_line_width", nozzle_diameter);
-
                 if (offset_ex(expoly, -0.2 * scale_(initial_layer_line_width)).empty())
                     continue;
 
@@ -574,8 +590,9 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
     const Layer* target_layer = nullptr;
     for(auto layer : object.layers()){
         for(auto layerm : layer->regions()){
+            const coordf_t line_width = first_layer_wall_width(object, *layerm);
             for(auto& expoly : layerm->raw_slices){
-                if (!offset_ex(expoly, -0.2 * scale_(object.config().line_width)).empty()) {
+                if (!offset_ex(expoly, -0.2 * scale_(line_width)).empty()) {
                     target_layer = layer;
                     break;
                 }
@@ -592,10 +609,8 @@ std::vector<unsigned int> ToolOrdering::generate_first_layer_tool_order(const Pr
 
     for (auto layerm : target_layer->regions()) {
         int extruder_id = layerm->region().config().option("wall_filament")->getInt();
+        const coordf_t line_width = first_layer_wall_width(object, *layerm);
         for (auto expoly : layerm->raw_slices) {
-            const double nozzle_diameter = object.print()->config().nozzle_diameter.get_at(0);
-            const coordf_t line_width = object.config().get_abs_value("line_width", nozzle_diameter);
-
             if (offset_ex(expoly, -0.2 * scale_(line_width)).empty())
                 continue;
 

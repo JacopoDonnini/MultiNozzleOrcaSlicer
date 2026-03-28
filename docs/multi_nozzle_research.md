@@ -254,14 +254,44 @@ This milestone is deliberately limited to validation and feature gating. The goa
 - mixed-nozzle plus Organic or tree support is rejected
 - standard single-nozzle prints and standard same-nozzle multi-tool prints continue through the existing validation path
 
-## Follow-Up Sites For The Next Milestone
+## Implementation Update: Milestone 2
 
-These were intentionally not changed in this milestone and should be handled next:
+### Files changed
+
+- `src/libslic3r/PrintObject.cpp`
+- `src/libslic3r/GCode/ToolOrdering.cpp`
+- `docs/multi_nozzle_research.md`
+
+### Exact code sites changed
 
 - `src/libslic3r/PrintObject.cpp::PrintObject::detect_overhangs_for_lift`
-  - currently uses `nozzle_diameter.get_at(0)`
-- `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order`
-  - currently uses first-nozzle width assumptions
+- `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order(const Print&)`
+- `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order(const PrintObject&)`
+
+### Rationale for each change
+
+`PrintObject::detect_overhangs_for_lift`
+
+- this function is object-level and does not know the exact active wall tool for each island when it computes the auto-lift overhang mask
+- the previous `nozzle_diameter.get_at(0)` assumption was unsafe for mixed-nozzle-by-role
+- the new code keeps the existing object-level `line_width` behavior, but replaces nozzle 0 with a conservative wall-based fallback: the maximum wall nozzle used by the object's regions
+
+`ToolOrdering::generate_first_layer_tool_order`
+
+- these overloads already iterate `LayerRegion` objects and already know each region's `wall_filament`
+- the previous code still derived width from nozzle 0
+- the new code computes first-layer width from the wall tool attached to each region, which is the correct existing role/tool source for this path
+
+### Remaining risks or assumptions
+
+- `detect_overhangs_for_lift` still uses an object-wide generic `line_width`, because the function does not have a safe per-island active-tool abstraction at this stage
+- the new `detect_overhangs_for_lift` nozzle choice is intentionally conservative: it prefers avoiding under-detection of overhangs in mixed-wall-nozzle cases
+- the `PrintObject` overload of `generate_first_layer_tool_order` still follows its existing width-key semantics and does not broaden into a larger first-layer flow refactor
+
+## Follow-Up Sites For The Next Milestone
+
+These remain intentionally deferred after Milestone 2:
+
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::split_top_surfaces`
   - currently mixes wall-nozzle assumptions into infill-adjacent geometry
 - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
