@@ -1,24 +1,607 @@
 # Multi-Nozzle Research (OrcaSlicer)
 
 ## Status
-Phase 1 — Architectural analysis (not started)
+
+Phase 1 complete. This document is the authoritative pre-implementation research note for mixed-nozzle-by-role support.
+
+Current scope of this document:
+
+- architecture and data-flow audit
+- code-backed feasibility analysis
+- candidate strategy comparison
+- v1 recommendation and phased implementation plan
+
+This pass is docs-only. No slicer behavior, GUI behavior, or preset migration has been changed.
 
 ## Goal
-Support different nozzle sizes within a single print:
-- small nozzle → outer perimeters
-- large nozzle → infill
 
-## Notes
-This file is the authoritative log of findings during analysis.
+Evaluate whether OrcaSlicer can support different physical nozzle diameters within one print, starting with this narrow use case:
 
----
+- smaller nozzle for outer walls
+- larger nozzle for sparse infill
 
-## Findings
+The core question is not whether line width can vary. The core question is whether OrcaSlicer can support a coherent backend model where role selection can resolve to different real tools with different `nozzle_diameter` values, and where that selection remains consistent from slicing through G-code emission.
 
-### (empty)
+## Executive Summary
 
----
+The strongest finding from this audit is that OrcaSlicer already has a meaningful backend path for this feature. A prototype of "small nozzle for walls, large nozzle for sparse infill" is already expressible today on a real multi-tool printer profile by using existing role filament settings such as `wall_filament` and `sparse_infill_filament`.
 
-## Open Questions
+The project therefore looks much more like feature hardening than feature invention.
 
-- (empty)
+The core execution path already exists:
+
+`role -> selected tool -> selected tool nozzle_diameter -> Flow -> tool ordering -> G-code tool change`
+
+That path is visible in:
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder`
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::flow`
+- `src/libslic3r/Fill/Fill.cpp::group_fills`
+- `src/libslic3r/GCode/ToolOrdering.cpp::LayerTools::extruder`
+- `src/libslic3r/GCode.cpp::GCode::set_extruder`
+
+However, OrcaSlicer is not fully mixed-nozzle-safe today. Several paths still assume the first nozzle or equal nozzle diameters, especially in:
+
+- `src/libslic3r/PrintObject.cpp::PrintObject::detect_overhangs_for_lift`
+- `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::split_top_surfaces`
+- `src/libslic3r/Support/TreeSupport.cpp::TreeSupport::detect_overhangs`
+- `src/libslic3r/Support/TreeSupport.cpp::TreeSupport::draw_circles`
+- `src/libslic3r/GCode/WipeTower.cpp::WipeTower::WipeTower`
+- `src/libslic3r/GCode/WipeTower2.cpp`
+
+Recommended direction for v1:
+
+- do not fake the feature with width-only tricks
+- reuse the existing role-to-tool backend path
+- keep v1 backend-first and narrow
+- harden or guard the unsafe sites instead of inventing a new top-level abstraction immediately
+
+## Implementation Principle
+
+The v1 design should follow OrcaSlicer's existing execution model instead of inventing a parallel abstraction:
+
+`role -> selected tool -> selected tool nozzle_diameter -> Flow -> tool ordering -> G-code tool change`
+
+In concrete Orca terms:
+
+- role selection happens through region/process settings such as `wall_filament`, `sparse_infill_filament`, and `solid_infill_filament`
+- tool selection by role is implemented in `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder`
+- nozzle diameter is then read from the selected tool in `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+- the resulting `Flow` object drives width and spacing
+- layer and tool planning is handled by `src/libslic3r/GCode/ToolOrdering.cpp`
+- final tool changes are emitted in `src/libslic3r/GCode.cpp::GCode::set_extruder`
+
+This means the project is primarily about hardening and constraining an existing backend path, not replacing it.
+
+## Direct Answer: Is The Feature Already Partly Expressible Today?
+
+Yes, partially.
+
+A prototype of "small nozzle for walls, large nozzle for sparse infill" is already achievable today if all of the following are true:
+
+- the printer profile is a real multi-tool profile with multiple `nozzle_diameter` entries
+- walls and infill are assigned to different tools with existing settings such as `wall_filament` and `sparse_infill_filament`
+- the print avoids unsupported or unsafe subsystems such as mixed-nozzle wipe tower and mixed-nozzle tree support
+
+Code-backed basis:
+
+- `src/libslic3r/PrintConfig.cpp` defines `wall_filament`, `sparse_infill_filament`, `solid_infill_filament`, and `nozzle_diameter`
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder` maps wall, sparse infill, and solid infill roles to different configured tools
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow` reads the nozzle diameter from the selected tool and builds the corresponding `Flow`
+- `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::collect_extruders` and `src/libslic3r/GCode.cpp::GCode::set_extruder` already propagate those tool choices into printing order and emitted G-code
+
+What fails today is not the existence of this path. What fails today is robustness around code sites that still assume:
+
+- nozzle 0
+- wall nozzle for non-wall geometry calculations
+- equal nozzle diameters in wipe tower logic
+- tree support line width derived from the first nozzle
+
+## Repository And Architecture Map
+
+### Main modules relevant to this feature
+
+Config and profile handling:
+
+- `src/libslic3r/PrintConfig.cpp`
+- `src/libslic3r/PrintConfig.hpp`
+- `src/slic3r/GUI/ConfigManipulation.cpp`
+- `resources/profiles/`
+
+Slicing pipeline:
+
+- `src/libslic3r/Print.cpp::Print::process`
+- `src/libslic3r/PrintObjectSlice.cpp::PrintObject::slice`
+- `src/libslic3r/PrintObject.cpp::PrintObject::make_perimeters`
+- `src/libslic3r/PrintObject.cpp::PrintObject::prepare_infill`
+- `src/libslic3r/PrintObject.cpp::PrintObject::infill`
+- `src/libslic3r/PrintObject.cpp::PrintObject::generate_support_material`
+
+Perimeters:
+
+- `src/libslic3r/Layer.cpp::Layer::make_perimeters`
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::make_perimeters`
+- `src/libslic3r/PerimeterGenerator.cpp`
+
+Infill:
+
+- `src/libslic3r/PrintObject.cpp::PrintObject::prepare_infill`
+- `src/libslic3r/PrintObject.cpp::PrintObject::infill`
+- `src/libslic3r/Layer.cpp::Layer::make_fills`
+- `src/libslic3r/Fill/Fill.cpp::group_fills`
+
+Extrusion entities and roles:
+
+- `src/libslic3r/ExtrusionEntity.hpp`
+
+Tool and nozzle handling:
+
+- `src/libslic3r/PrintRegion.cpp`
+- `src/libslic3r/Flow.cpp`
+- `src/libslic3r/GCode/ToolOrdering.cpp`
+- `src/libslic3r/GCode.cpp`
+
+Support and tree support:
+
+- `src/libslic3r/Flow.cpp`
+- `src/libslic3r/PrintObject.cpp::PrintObject::generate_support_material`
+- `src/libslic3r/Support/TreeSupport.cpp`
+
+Tool changes, purge, and wipe tower:
+
+- `src/libslic3r/GCode.cpp`
+- `src/libslic3r/GCode/WipeTower.cpp`
+- `src/libslic3r/GCode/WipeTower2.cpp`
+- `src/libslic3r/GCode/ToolOrdering.cpp`
+
+### Data flow from settings to G-code
+
+1. Machine, process, and object settings are defined in `src/libslic3r/PrintConfig.cpp`, including `nozzle_diameter`, `wall_filament`, `sparse_infill_filament`, and `solid_infill_filament`.
+2. Object and region configs are normalized before slicing. Tool lists for each object are collected by `src/libslic3r/PrintRegion.cpp::PrintRegion::collect_object_printing_extruders` and `src/libslic3r/PrintObject.cpp::PrintObject::object_extruders`.
+3. Geometry is sliced into layer-region surfaces through `src/libslic3r/PrintObjectSlice.cpp::slice_volumes_inner`, `src/libslic3r/PrintObjectSlice.cpp::slices_to_regions`, and `src/libslic3r/PrintObjectSlice.cpp::PrintObject::slice`.
+4. Perimeters are generated by `Print::process -> PrintObject::make_perimeters -> Layer::make_perimeters -> LayerRegion::make_perimeters`.
+5. Infill regions are prepared by `Print::process -> PrintObject::prepare_infill`, then toolpaths are generated by `PrintObject::infill -> Layer::make_fills -> Fill::group_fills`.
+6. Role-to-tool selection and role-to-flow construction happen via `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder` and `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`.
+7. Layer tool usage is collected by `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::collect_extruders`.
+8. Real tool changes are emitted during export by `src/libslic3r/GCode.cpp::GCode::set_extruder`, with wipe/nozzle-change integration handled by `src/libslic3r/GCode.cpp::WipeTowerIntegration::append_tcr` and the `WipeTower` code.
+
+## Core Evidence Ledger
+
+### Claim 1: Role-based tool selection already drives flow construction for walls
+
+Evidence:
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder`
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::flow`
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::make_perimeters`
+
+Call chain:
+
+`Print::process -> PrintObject::make_perimeters -> Layer::make_perimeters -> LayerRegion::make_perimeters -> LayerRegion::flow -> PrintRegion::flow`
+
+What the code is doing:
+
+- `PrintRegion::extruder` maps `frPerimeter` and `frExternalPerimeter` to `m_config.wall_filament`
+- `PrintRegion::flow` selects the width key for the role, then reads `print_config.nozzle_diameter.get_at(extruder(role) - 1)`
+- the selected nozzle diameter is passed into `Flow::new_from_config_width`
+
+Confidence:
+
+- High
+
+## Confirmed Facts
+
+- Mixed-nozzle-by-role is already partly expressible today through the existing role-to-tool path.
+- The core backend model is `role -> selected tool -> selected tool nozzle_diameter -> Flow -> tool ordering -> G-code tool change`.
+- The first safe v1 slice should stay backend-only and explicitly reject unsupported mixed-nozzle combinations instead of trying to partially support them.
+
+## v1 Supported / Unsupported Matrix
+
+| Case | v1 status | Notes |
+|---|---|---|
+| Real multi-tool printer with different physical nozzle diameters | Supported | Core target |
+| Outer walls on smaller nozzle, sparse infill on larger nozzle | Supported | Primary first use case |
+| Existing role filament settings as control plane | Supported | Reuse `wall_filament`, `sparse_infill_filament`, `solid_infill_filament` |
+| Backend-only execution using current config model | Supported | Preferred v1 path |
+| Single physical nozzle pretending to be multiple nozzle sizes | Unsupported | Not a v1 goal |
+| GUI-first workflow | Unsupported in v1 | Backend first |
+| Profile migration / automatic preset conversion for the feature | Unsupported in v1 | Manual setup only at first |
+| Mixed-nozzle with prime tower / wipe tower | Unsupported in v1 | Rejected in `Print::validate` |
+| Mixed-nozzle tree support | Unsupported in v1 | Rejected in `Print::validate` |
+| Mixed-nozzle support with `support_filament == 0` or current-tool ambiguity | Unsupported or guarded in v1 | Still needs later audit |
+
+## First Implementation Slice
+
+The first implementation slice is intentionally narrow:
+
+- backend only
+- no GUI changes
+- no profile migration
+- no wipe tower mixed-nozzle support
+- no tree support mixed-nozzle support
+
+This slice is only meant to harden the existing backend wall/infill path and to gate obviously unsafe combinations before slicing proceeds.
+
+## Implementation Update: Milestone 1
+
+### Files changed
+
+- `src/libslic3r/Print.cpp`
+- `docs/multi_nozzle_research.md`
+
+### Exact code site changed
+
+- `src/libslic3r/Print.cpp::Print::validate`
+
+### Rationale
+
+This milestone is deliberately limited to validation and feature gating. The goal is to define the v1-safe operating envelope without changing geometry generation, tool ordering, or flow construction yet.
+
+### What changed in `Print::validate`
+
+- added a localized check for whether the current print actually uses multiple nozzle diameters across its used extruders
+- reject mixed-nozzle prints when prime tower or wipe tower logic is active
+- reject mixed-nozzle prints when tree support is active
+- keep the existing prime-tower filament-diameter warning path for non-mixed-nozzle cases
+
+### V1 contract now enforced by code
+
+- mixed-nozzle-by-role v1 is only intended for the backend wall/infill path
+- mixed-nozzle plus prime tower is rejected
+- mixed-nozzle plus Organic or tree support is rejected
+- standard single-nozzle prints and standard same-nozzle multi-tool prints continue through the existing validation path
+
+## Follow-Up Sites For The Next Milestone
+
+These were intentionally not changed in this milestone and should be handled next:
+
+- `src/libslic3r/PrintObject.cpp::PrintObject::detect_overhangs_for_lift`
+  - currently uses `nozzle_diameter.get_at(0)`
+- `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order`
+  - currently uses first-nozzle width assumptions
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::split_top_surfaces`
+  - currently mixes wall-nozzle assumptions into infill-adjacent geometry
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::generate_lower_polygons_series`
+- `src/libslic3r/Slicing.cpp`
+  - confirm and, if needed, fix object-extruder indexing in layer-height helpers
+- `src/libslic3r/Support/TreeSupport.cpp::TreeSupport::detect_overhangs`
+- `src/libslic3r/Support/TreeSupport.cpp::TreeSupport::draw_circles`
+
+## Current Recommendation
+
+Keep the next milestone focused on correctness of the existing wall and sparse-infill path. Do not widen the feature surface until the perimeter, first-layer ordering, and local nozzle-lookup assumptions are fixed.
+
+## Nozzle-Size Semantics In OrcaSlicer
+
+### Where `nozzle_diameter` is defined and validated
+
+Defined:
+
+- `src/libslic3r/PrintConfig.cpp` adds `nozzle_diameter` as `coFloats`
+
+Validated and used in validation helpers:
+
+- `src/libslic3r/PrintConfig.cpp` checks `cfg.nozzle_diameter.values`
+- `src/libslic3r/PrintConfig.cpp` uses `nozzle_diameter` as `ratio_over` for multiple width-related settings
+
+Semantics:
+
+- machine-level
+- per tool or extruder
+- vector-valued
+- not stored directly per role
+
+### Where nozzle diameter is copied into local slicing state
+
+Primary local state carrier:
+
+- `src/libslic3r/Flow.hpp` and `src/libslic3r/Flow.cpp`
+
+Important usage sites:
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::bridging_flow`
+- `src/libslic3r/Flow.cpp::Flow::new_from_config_width`
+- `src/libslic3r/Flow.cpp::Flow::auto_extrusion_width`
+
+Code behavior:
+
+- role resolves to tool
+- tool resolves to nozzle diameter
+- `Flow` stores width, height, spacing, nozzle diameter, and bridge state
+
+### What nozzle diameter influences
+
+Confirmed influences:
+
+- default line width derivation through `Flow::auto_extrusion_width`
+- percent-based line width resolution through `Flow::new_from_config_width`
+- extrusion spacing through `Flow`
+- bridge flow construction through `LayerRegion::bridging_flow`
+- support flow construction in `src/libslic3r/Flow.cpp`
+
+### Is `nozzle_diameter` global, per tool, per process, or per role?
+
+Confirmed answer:
+
+- global to the machine config as a vector
+- per tool or extruder semantically
+- consumed per role only indirectly through role-to-tool selection
+
+## Existing Multi-Tool / Tool-Change / Nozzle-Change Support
+
+### Existing role-to-tool control plane
+
+Config definitions:
+
+- `src/libslic3r/PrintConfig.cpp` defines `sparse_infill_filament`
+- `src/libslic3r/PrintConfig.cpp` defines `wall_filament`
+- `src/libslic3r/PrintConfig.cpp` defines `solid_infill_filament`
+- `src/libslic3r/PrintConfig.cpp` defines `single_extruder_multi_material`
+
+UI exposure:
+
+- `src/slic3r/GUI/ConfigManipulation.cpp` toggles `wall_filament`
+- `src/slic3r/GUI/ConfigManipulation.cpp` toggles `sparse_infill_filament`
+- `src/slic3r/GUI/ConfigManipulation.cpp` toggles `solid_infill_filament`
+- those fields are hidden or constrained in SEMM-related paths
+
+### Existing multi-tool execution support
+
+Evidence:
+
+- `src/libslic3r/GCode/ToolOrdering.cpp::LayerTools::wall_filament`
+- `src/libslic3r/GCode/ToolOrdering.cpp::LayerTools::sparse_infill_filament`
+- `src/libslic3r/GCode/ToolOrdering.cpp::LayerTools::solid_infill_filament`
+- `src/libslic3r/GCode.cpp::GCode::set_extruder`
+
+What this means:
+
+- Orca already knows how to assign different path families to different real tools
+- Orca already knows how to emit tool changes accordingly
+
+### Existing nozzle-change support
+
+Evidence:
+
+- `src/libslic3r/GCode.cpp::WipeTowerIntegration::append_tcr`
+- `src/libslic3r/GCode/WipeTower.cpp::WipeTower::tool_change`
+- `src/libslic3r/GCode/WipeTower.cpp::WipeTower::nozzle_change`
+
+What this means:
+
+- Orca already distinguishes normal tool changes from a nozzle-change-related path in wipe tower integration
+- the closest existing abstraction for "different physical deposition capability" is still the multi-tool and wipe/nozzle-change machinery, not a dedicated deposition-profile abstraction
+
+### Existing machine profiles that show multi-nozzle or toolchanger intent
+
+- `resources/profiles/Custom/machine/MyToolChanger.json`
+- `resources/profiles/Custom/machine/fdm_toolchanger_common.json`
+- `resources/profiles/BBL/machine/Bambu Lab H2D.json`
+
+## H2C / H2D Audit
+
+### Search result summary
+
+Confirmed during source search:
+
+- no `H2C` slicing-core symbols were found in `src/libslic3r`
+- no `H2C` execution model was found in wall, infill, flow, or G-code planning code
+- `H2D` appears in preset and profile plumbing rather than slicing-core logic
+
+Relevant references:
+
+- `src/libslic3r/PresetBundle.cpp`
+- `resources/profiles/BBL/machine/Bambu Lab H2D.json`
+- `resources/hms/hms_en_239.json`
+- `localization/i18n/ru/OrcaSlicer_ru.po`
+
+What the code and resources are actually doing:
+
+- `PresetBundle.cpp` contains preset-name conversion logic for H2D-specific preset naming
+- `Bambu Lab H2D.json` defines a machine profile with multiple nozzle diameters
+- HMS and localization files mention H2D and "Toolhead Enhanced Cooling Fan" in hardware messaging
+
+Conclusion:
+
+H2C is not relevant to the slicing-core execution model for this feature. The reusable backend model for v1 is the existing role-to-tool and tool-change path, not an H2C-specific abstraction.
+
+Confidence:
+
+- High
+
+## Role-Based Slicing Path Analysis
+
+### Role taxonomy
+
+Role definitions live in:
+
+- `src/libslic3r/ExtrusionEntity.hpp`
+
+Important role families:
+
+- perimeter roles
+- external perimeter roles
+- internal infill
+- solid infill
+- top solid infill
+- support and interface roles
+- bridge and mixed roles
+
+### Perimeters
+
+Evidence:
+
+- `src/libslic3r/PrintObject.cpp::PrintObject::make_perimeters`
+- `src/libslic3r/Layer.cpp::Layer::make_perimeters`
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::make_perimeters`
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+
+Call chain:
+
+`Print::process -> PrintObject::make_perimeters -> Layer::make_perimeters -> LayerRegion::make_perimeters -> PrintRegion::flow`
+
+Assignments:
+
+- tool: `wall_filament`
+- width: `outer_wall_line_width` or `inner_wall_line_width`
+- spacing: derived by `Flow`
+- flow: built from role-selected nozzle diameter
+- speed: applied later in G-code generation
+
+Earliest clean intervention point:
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder`
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+
+### Sparse infill
+
+Evidence:
+
+- `src/libslic3r/PrintObject.cpp::PrintObject::prepare_infill`
+- `src/libslic3r/PrintObject.cpp::PrintObject::infill`
+- `src/libslic3r/Layer.cpp::Layer::make_fills`
+- `src/libslic3r/Fill/Fill.cpp::group_fills`
+
+Assignments:
+
+- tool: `sparse_infill_filament`
+- width: `sparse_infill_line_width`
+- spacing: derived from `params.flow.spacing()`
+- flow: `layerm.flow(frInfill, ...)`
+- speed: `sparse_infill_speed`
+
+Earliest clean intervention point:
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder`
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+
+### Solid and top solid infill
+
+Evidence:
+
+- `src/libslic3r/Fill/Fill.cpp::group_fills`
+
+Assignments:
+
+- tool: `solid_infill_filament`
+- width: `internal_solid_infill_line_width` and `top_surface_line_width`
+- spacing: `params.flow.spacing()`
+- flow: `layerm.flow(frSolidInfill)` or role-specific variants
+- speed: `internal_solid_infill_speed` and `top_surface_speed`
+
+Risk:
+
+- top and solid infill share some boundary logic with perimeter overlap code in `PerimeterGenerator.cpp`, so these roles need slightly more auditing than sparse infill
+
+### Supports
+
+Evidence:
+
+- `src/libslic3r/Flow.cpp`
+- `src/libslic3r/PrintObject.cpp::PrintObject::generate_support_material`
+- `src/libslic3r/Support/TreeSupport.cpp`
+
+Assignments:
+
+- tool: `support_filament` and `support_interface_filament`
+- support flow is role aware in `Flow.cpp`
+- tree support still uses first-nozzle shortcuts in important geometry calculations
+
+Conclusion:
+
+Support is not a good first target for v1 mixed-nozzle-by-role.
+
+### Claim 2: Role-based tool selection already drives flow construction for sparse and solid infill
+
+Evidence:
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder`
+- `src/libslic3r/Fill/Fill.cpp::group_fills`
+- `src/libslic3r/Layer.cpp::Layer::make_fills`
+
+Call chain:
+
+`Print::process -> PrintObject::infill -> Layer::make_fills -> Fill::group_fills -> layerm.region().extruder(role) / layerm.flow(role)`
+
+What the code is doing:
+
+- `PrintRegion::extruder` maps `frInfill` to `sparse_infill_filament`
+- `PrintRegion::extruder` maps `frSolidInfill` and `frTopSolidInfill` to `solid_infill_filament`
+- `Fill::group_fills` stores both `params.extruder` and `params.flow` from the selected role
+- lock/skin flow in `Fill::group_fills` also explicitly re-reads `nozzle_diameter` from `layerm.region().extruder(extrusion_role) - 1`
+
+Confidence:
+
+- High
+
+### Claim 3: Nozzle diameter is read from the selected tool, not assumed globally, in the main wall/infill flow path
+
+Evidence:
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+- `src/libslic3r/LayerRegion.cpp::LayerRegion::bridging_flow`
+- `src/libslic3r/Flow.cpp::Flow::new_from_config_width`
+
+Call chain:
+
+`PrintRegion::extruder -> PrintRegion::flow -> Flow::new_from_config_width`
+
+What the code is doing:
+
+- `PrintRegion::flow` chooses the tool for the current role
+- it then indexes `print_config.nozzle_diameter` with that tool
+- `Flow::new_from_config_width` uses that nozzle diameter to derive width and spacing, including auto width resolution and percent-based width resolution
+
+Confidence:
+
+- High
+
+### Claim 4: Existing tool ordering and G-code routing already reuse the same role-to-tool model
+
+Evidence:
+
+- `src/libslic3r/GCode/ToolOrdering.cpp::LayerTools::extruder`
+- `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::collect_extruders`
+- `src/libslic3r/GCode.cpp::GCode::set_extruder`
+
+Call chain:
+
+`ToolOrdering::collect_extruders -> LayerTools::extruder -> GCode::set_extruder`
+
+What the code is doing:
+
+- `LayerTools::extruder` returns wall, sparse infill, or solid infill filament depending on the extrusion collection contents
+- `ToolOrdering::collect_extruders` adds wall and infill extruders to per-layer tool sets
+- `GCode::set_extruder` emits real tool changes during G-code generation when the tool changes
+
+Confidence:
+
+- High
+
+### Claim 5: The mixed-nozzle / experimental warning path in `Print.cpp` is real and currently tied to prime tower
+
+Evidence:
+
+- `src/libslic3r/Print.cpp::Print::validate`
+- `src/libslic3r/Print.cpp::Print::has_wipe_tower`
+
+Call chain:
+
+`Print::process setup -> Print::validate -> has_wipe_tower check -> compare used extruders' nozzle and filament diameters`
+
+What the code is doing:
+
+- `Print::validate` checks `this->has_wipe_tower()`
+- it takes the first used extruder as the comparison baseline
+- it compares nozzle and filament diameters across all used extruders
+- if they differ, it sets a warning: mixed nozzle and filament diameters with prime tower are "very experimental"
+
+Confidence:
+
+- High

@@ -1337,21 +1337,43 @@ StringObjectException Print::validate(StringObjectException *warning, Polygons* 
                     return {_u8L("Variable layer height is not supported with Organic supports.") };
         }
 
+    const bool mixed_nozzle_diameters = [this, &extruders]() {
+        if (extruders.size() < 2)
+            return false;
+
+        const double first_nozzle_diam = m_config.nozzle_diameter.get_at(extruders.front());
+        for (const auto extruder_idx : extruders) {
+            const double nozzle_diam = m_config.nozzle_diameter.get_at(extruder_idx);
+            if (nozzle_diam - EPSILON > first_nozzle_diam || nozzle_diam + EPSILON < first_nozzle_diam)
+                return true;
+        }
+        return false;
+    }();
+
+    if (mixed_nozzle_diameters) {
+        for (const PrintObject *object : m_objects) {
+            if (object->has_support_material() && is_tree(object->config().support_type.value))
+                return {L("Mixed nozzle diameters are currently supported only for the backend wall/infill path in v1. Mixed-nozzle prints with Organic/tree supports are not supported."), object, "support_type"};
+        }
+    }
+
     if (this->has_wipe_tower() && ! m_objects.empty()) {
-        // Make sure all extruders use same diameter filament and have the same nozzle diameter
-        // EPSILON comparison is used for nozzles and 10 % tolerance is used for filaments
-        double first_nozzle_diam = m_config.nozzle_diameter.get_at(extruders.front());
+        if (mixed_nozzle_diameters)
+            return {L("Mixed nozzle diameters are currently supported only for the backend wall/infill path in v1. Mixed-nozzle prints with the prime tower are not supported."), nullptr, "enable_prime_tower"};
+
+        // Make sure all extruders use same diameter filament.
+        // 10 % tolerance is used for filaments.
         double first_filament_diam = m_config.filament_diameter.get_at(extruders.front());
         for (const auto& extruder_idx : extruders) {
-            double nozzle_diam = m_config.nozzle_diameter.get_at(extruder_idx);
             double filament_diam = m_config.filament_diameter.get_at(extruder_idx);
-            if (nozzle_diam - EPSILON > first_nozzle_diam || nozzle_diam + EPSILON < first_nozzle_diam
-                || std::abs((filament_diam - first_filament_diam) / first_filament_diam) > 0.1) {
-                // return { L("Different nozzle diameters and different filament diameters may not work well when prime tower is enabled. It's very experimental, please proceed with caucious.") };
-                    warning->string = L("Different nozzle diameters and different filament diameters may not work well when the prime tower is enabled. It's very experimental, so please proceed with caution.");
-                    warning->opt_key = "nozzle_diameter";
-                    break;
+            if (std::abs((filament_diam - first_filament_diam) / first_filament_diam) > 0.1) {
+                if (warning != nullptr) {
+                    warning->string = L("Different filament diameters may not work well when the prime tower is enabled. It's very experimental, so please proceed with caution.");
+                    warning->opt_key = "filament_diameter";
+                    warning->is_warning = true;
                 }
+                break;
+            }
         }
 
         if (! m_config.use_relative_e_distances)
