@@ -566,6 +566,97 @@ The previous checkpoint confirmed that both perimeter generators were still shap
 - `generate_lower_polygons_series` still uses wall nozzle diameter and remains intentionally deferred because no direct sparse-infill correctness issue is proven there for the current v1 scope
 - broader solid/top-solid boundary logic remains outside this milestone
 
+## Readiness Checkpoint: Narrow v1 Backend Path
+
+### Scope of this checkpoint
+
+This is a backend readiness checkpoint for the approved narrow v1 contract only:
+
+- real multi-tool printers
+- walls on one tool/nozzle
+- sparse infill on another tool/nozzle
+- backend-only support
+- mixed-nozzle wipe tower and tree support remain unsupported
+
+No code was changed in this checkpoint.
+
+### End-to-end backend path reviewed
+
+The currently hardened backend path is:
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder`
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`
+- `src/libslic3r/PrintObject.cpp::PrintObject::detect_overhangs_for_lift`
+- `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::split_top_surfaces`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
+- `src/libslic3r/Slicing.cpp::SlicingParameters::create_from_config`
+- `src/libslic3r/Fill/Fill.cpp::group_fills`
+- `src/libslic3r/GCode/ToolOrdering.cpp::LayerTools::extruder`
+- `src/libslic3r/Print.cpp::Print::validate`
+
+### Hard blockers
+
+No remaining hard blocker is currently code-proven for the exact narrow v1 wall-plus-sparse-infill backend path.
+
+Rationale:
+
+- role-to-tool resolution is already in place in `src/libslic3r/PrintRegion.cpp`
+- the wall/infill geometry leaks previously identified for the narrow path have been corrected in:
+  - `src/libslic3r/PrintObject.cpp::PrintObject::detect_overhangs_for_lift`
+  - `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order`
+  - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::split_top_surfaces`
+  - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
+  - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
+  - `src/libslic3r/Slicing.cpp::SlicingParameters::create_from_config`
+- downstream fill grouping already prints `stInternal` using sparse infill role/tool/flow in `src/libslic3r/Fill/Fill.cpp::group_fills`
+- layer/tool routing for wall vs sparse infill already exists in `src/libslic3r/GCode/ToolOrdering.cpp::LayerTools::extruder`
+
+### Non-blocking future hardening
+
+- `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::generate_lower_polygons_series`
+  - still uses wall nozzle diameter
+  - currently affects perimeter overhang sampling, not proven sparse-infill correctness for the narrow v1 contract
+- broader solid/top-solid boundary behavior in `PerimeterGenerator`
+  - still deserves future audit if v1 expands beyond walls plus sparse infill
+- support-material paths beyond the gated tree-support case
+  - not part of the approved narrow v1 contract
+  - not yet hardened as a mixed-nozzle feature surface
+
+These are worth future work, but they are not currently code-proven blockers for the exact scoped backend mode.
+
+### Unsupported-by-design areas already gated out
+
+- mixed-nozzle plus prime tower / wipe tower
+  - rejected in `src/libslic3r/Print.cpp::Print::validate`
+- mixed-nozzle plus Organic/tree support
+  - rejected in `src/libslic3r/Print.cpp::Print::validate`
+
+These remain outside the narrow v1 contract by design.
+
+### Readiness conclusion
+
+The backend now appears ready for controlled validation on the narrow v1 path.
+
+That conclusion is limited to prints that stay inside the approved contract:
+
+- real multi-tool printer profile
+- walls on one nozzle/tool
+- sparse infill on another nozzle/tool
+- no mixed-nozzle wipe tower
+- no mixed-nozzle tree support
+
+### Recommended next phase
+
+Start practical validation / slicing tests.
+
+Why this is the best next step:
+
+- there is no remaining code-proven blocker for the exact narrow backend path
+- the next highest-value work is to confirm real slicing output and G-code behavior on representative validation cases
+- that validation will tell us whether another backend correction is actually needed before any GUI or profile work
+
 ## Follow-Up Sites For The Next Milestone
 
 These remain intentionally deferred after Milestone 5:
@@ -578,6 +669,129 @@ These remain intentionally deferred after Milestone 5:
 ## Current Recommendation
 
 Keep the next milestone focused on correctness of the existing wall and sparse-infill path. Do not widen the feature surface until the perimeter, first-layer ordering, and local nozzle-lookup assumptions are fixed.
+
+## Controlled Validation Plan: Narrow v1 Backend Path
+
+### Scope
+
+This validation pass is for the approved narrow backend contract only:
+
+- real multi-tool printers
+- walls on one tool/nozzle
+- sparse infill on another tool/nozzle
+- backend-only support
+- mixed-nozzle prime tower / wipe tower unsupported
+- mixed-nozzle Organic/tree support unsupported
+
+No backend code was changed in this checkpoint.
+
+### Validation harness and practical constraints
+
+Evidence:
+
+- `resources/profiles/Custom/machine/MyToolChanger.json` defines a toolchanger-style machine model with mixed nozzle diameters (`0.4;0.2;0.6;0.8`)
+- `resources/profiles/Custom/machine/MyToolChanger 0.4 nozzle.json` and `resources/profiles/Custom/machine/MyToolChanger 0.6 nozzle.json` are shipped instantiated machine presets, but they override all nozzle entries to a uniform value
+- `resources/profiles/Custom/process/fdm_process_mytoolchanger_common.json` enables `enable_prime_tower = 1` by default, so validation must explicitly turn the prime tower off
+- `src/OrcaSlicer.cpp::CLI::print_help` and `src/OrcaSlicer.cpp::CLI::run` confirm a CLI slicing path with `--load_settings`, `--load_filaments`, `outputdir`, and `slice`
+
+Constraint observed in this workspace:
+
+- there is currently no built `orca-slicer` / `OrcaSlicer` executable under `build/`, so this branch is ready for practical validation but the actual slice runs still require a local build first
+
+### Temporary validation preset recipe
+
+Use the existing Custom toolchanger profiles as the base and apply a temporary local override only for validation. Do not commit a new preset in this phase.
+
+Base references:
+
+- machine base: `resources/profiles/Custom/machine/MyToolChanger 0.4 nozzle.json`
+- process base: `resources/profiles/Custom/process/0.20mm Standard @MyToolChanger.json`
+- common process defaults: `resources/profiles/Custom/process/fdm_process_mytoolchanger_common.json`
+
+Recommended temporary overrides for the main validation cases:
+
+- `nozzle_diameter = 0.4;0.6;0.4;0.4;0.4`
+- `wall_filament = 1`
+- `sparse_infill_filament = 2`
+- `solid_infill_filament = 1`
+- `enable_prime_tower = 0`
+- `enable_support = 0`
+- `layer_height = 0.20`
+- `sparse_infill_density = 15%`
+- `sparse_infill_pattern = rectilinear`
+
+This keeps the test inside the current backend contract:
+
+- walls use the smaller of the two active nozzles
+- sparse infill uses the larger nozzle
+- top and solid infill stay on the wall tool
+- unsupported mixed-nozzle paths remain disabled
+
+### Minimal validation matrix
+
+| Case | Model / setup | Primary path under test | What to inspect | Pass condition | Fail condition |
+|---|---|---|---|---|---|
+| Guard A | `tests/data/20mm_cube.obj` with the mixed-nozzle temporary preset, but `enable_prime_tower = 1` | `src/libslic3r/Print.cpp::Print::validate` | Slice should stop before geometry/G-code export | Validation rejects the job and points at `enable_prime_tower` | Slice continues or fails later in an unrelated way |
+| Guard B | `tests/data/cube_with_hole.obj` with the mixed-nozzle temporary preset, but Organic/tree support enabled | `src/libslic3r/Print.cpp::Print::validate` | Slice should stop before geometry/G-code export | Validation rejects the job and points at `support_type` | Slice continues or fails later in tree-support generation |
+| Positive 1 | `tests/data/20mm_cube.obj` with the main temporary preset | `src/libslic3r/PrintRegion.cpp::PrintRegion::flow`, `src/libslic3r/Fill/Fill.cpp::group_fills`, `src/libslic3r/GCode/ToolOrdering.cpp::LayerTools::extruder`, `src/libslic3r/GCode.cpp::GCode::set_extruder` | Mid layers in preview and emitted G-code | Walls stay on tool 1, sparse infill is on tool 2, and tool changes appear only at wall/infill transitions | Sparse infill stays on tool 1, walls leak to tool 2, or no tool change appears where sparse infill starts |
+| Positive 2 | `tests/data/cube_with_hole.obj` with the main temporary preset | `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::split_top_surfaces`, `process_classic` / `process_arachne`, then `src/libslic3r/Fill/Fill.cpp::group_fills` | Hole-adjacent wall/infill boundaries on middle and top-adjacent layers | Sparse infill near the hole is clipped cleanly against perimeters and top-boundary geometry remains coherent | Sparse infill visibly intrudes into walls, leaves an oversized moat, or narrow hole-adjacent sparse strips survive/disappear inconsistently |
+| Positive 3 | `tests/data/two_hollow_squares.obj` with the main temporary preset | `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic` / `process_arachne` `stInternal` shaping | Thin internal sparse regions in preview and G-code | Narrow internal regions survive or collapse in a way consistent with the sparse infill nozzle, not the wall/solid nozzle | Tiny internal sparse islands appear that are clearly too small for the 0.6 sparse tool, or valid sparse corridors vanish as if still shaped by the smaller nozzle |
+| Positive 4 | `tests/data/2x20x10.obj` plus `tests/data/20mm_cube.obj`, with `bottom_shell_layers = 0` so sparse infill appears on layer 0 | `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order` plus normal wall/infill routing | First layer only | Layer 0 contains both wall and sparse-infill tool usage where expected, and the thin wall object still slices cleanly on the first layer | Thin first-layer wall features disappear, or the expected first-layer wall/infill tool usage is missing or obviously misordered |
+
+### What to inspect in each successful slice
+
+For the positive cases, inspect both the sliced preview and the emitted G-code.
+
+Preview checks:
+
+- confirm that wall paths are still assigned to the wall tool and sparse infill paths to the sparse infill tool
+- inspect the wall-to-infill boundary on at least one middle layer where sparse infill is present
+- inspect one top-adjacent layer on the hole and thin-region cases to make sure the clip boundary does not look oversized or under-trimmed
+- on the first-layer stress case, inspect layer 0 specifically
+
+G-code checks:
+
+- confirm that the file contains real tool-change output when sparse infill begins on layers that include sparse infill
+- do not assume a literal `T0` / `T1` syntax; `src/libslic3r/GCode.cpp::GCode::set_extruder` routes through the writer/toolchange machinery, so machine flavor may emit a tool command or equivalent toolchange sequence
+- confirm that layers with only walls / solid layers do not insert unnecessary sparse-infill tool changes
+- confirm that the sparse-infill tool is used only for sparse infill in this narrow contract, with `solid_infill_filament = 1`
+
+### Why these cases are sufficient for the current branch
+
+- `src/libslic3r/PrintRegion.cpp::PrintRegion::extruder` and `src/libslic3r/PrintRegion.cpp::PrintRegion::flow` already define the role-to-tool-to-nozzle path under test
+- `src/libslic3r/Fill/Fill.cpp::group_fills` is the downstream point where `stInternal` becomes sparse infill role/tool/flow
+- the recently hardened backend sites are exactly the ones stressed by the matrix above:
+  - `src/libslic3r/PrintObject.cpp::PrintObject::detect_overhangs_for_lift`
+  - `src/libslic3r/GCode/ToolOrdering.cpp::ToolOrdering::generate_first_layer_tool_order`
+  - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::split_top_surfaces`
+  - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_classic`
+  - `src/libslic3r/PerimeterGenerator.cpp::PerimeterGenerator::process_arachne`
+  - `src/libslic3r/Slicing.cpp::SlicingParameters::create_from_config`
+
+### Evidence that should trigger another backend patch before GUI
+
+Another backend patch is justified before any GUI or preset work if any of the following is observed on the matrix above:
+
+- the validation guards in `src/libslic3r/Print.cpp::Print::validate` fail to reject mixed-nozzle prime tower or mixed-nozzle Organic/tree support
+- sparse infill is still emitted with the wall tool on the positive cases
+- wall-to-sparse-infill boundaries around holes or thin corridors are visibly clipped using the wrong spacing
+- `stInternal` thin regions survive or collapse in a way that matches the solid-infill or wall nozzle instead of the sparse-infill nozzle
+- the first-layer stress case loses thin wall islands or fails to produce the expected first-layer wall/infill tool usage
+- a compatible `0.4 wall / 0.6 sparse infill / 0.20 layer height` setup fails due to another nozzle-indexing or layer-height validation bug
+
+### Recommended execution order
+
+1. Run the two negative guard cases first.
+2. Run `20mm_cube.obj` as the basic positive control.
+3. Run `cube_with_hole.obj` and `two_hollow_squares.obj` as the geometry correctness cases.
+4. Run the first-layer stress case last with `bottom_shell_layers = 0`.
+
+This order makes it easy to distinguish:
+
+- validation/gating regressions
+- role-routing regressions
+- perimeter-to-sparse-infill boundary regressions
+- first-layer ordering regressions
 
 ## Nozzle-Size Semantics In OrcaSlicer
 
